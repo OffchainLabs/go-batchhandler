@@ -63,6 +63,7 @@ But those tx can be retrieved by some walkaround ways and will be supported in t
 For `decodebatch`:
 ```
 Usage of batchHandler:
+      --arbos-version uint                        ArbOS version of the child chain when the batch was posted, used to calculate the tx hash of BatchPostingReport msg (its format changed in ArbOS 50) (default 61)
       --blob-client.authorization string          Value to send with the HTTP Authorization: header for Beacon REST requests, must include both scheme and scheme parameters
       --blob-client.beacon-url string             Beacon Chain RPC URL to use for fetching blobs (normally on port 3500)
       --blob-client.blob-directory string         Full path of the directory to save fetched blobs

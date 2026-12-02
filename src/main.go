@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"os"
 	"strings"
 
@@ -10,7 +11,10 @@ import (
 	flag "github.com/spf13/pflag"
 
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/offchainlabs/nitro/arbnode"
+	"github.com/offchainlabs/nitro/arbnode/mel"
+	"github.com/offchainlabs/nitro/arbstate"
 	"github.com/offchainlabs/nitro/cmd/chaininfo"
 	"github.com/offchainlabs/nitro/cmd/util/confighelpers"
 	"github.com/offchainlabs/nitro/daprovider"
@@ -22,6 +26,7 @@ type BatchHandlerType struct {
 	ParentChainNodeURL    string                        `koanf:"parent-chain-node-url"`
 	BatchSubmissionTxHash string                        `koanf:"parent-chain-submission-tx-hash"`
 	ChildChainId          uint64                        `koanf:"child-chain-id"`
+	ArbosVersion          uint64                        `koanf:"arbos-version"`
 	BlobClient            headerreader.BlobClientConfig `koanf:"blob-client"`
 	ChainInfoFile         string                        `koanf:"chain-info-file"`
 }
@@ -64,6 +69,7 @@ func parseBatchHandlerType(args []string) (*BatchHandlerType, error) {
 	f.String("parent-chain-submission-tx-hash", "", "The batch submission transaction hash")
 	f.Uint64("child-chain-id", 0, "Child chain id")
 	f.String("chain-info-file", "", "Chain info file")
+	f.Uint64("arbos-version", params.MaxArbosVersionSupported, "ArbOS version of the child chain when the batch was posted, used to calculate the tx hash of BatchPostingReport msg (its format changed in ArbOS 50)")
 	headerreader.BlobClientAddOptions("blob-client", f)
 
 	k, err := confighelpers.BeginCommonParse(f, args)
@@ -116,6 +122,9 @@ func startBatchHandler(ctx context.Context, args []string) error {
 	}
 	var parentChainClient *ethclient.Client
 	parentChainClient, err = ethclient.DialContext(ctx, config.ParentChainNodeURL)
+	if err != nil {
+		return fmt.Errorf("failed to connect to parent chain node: %w", err)
+	}
 
 	submissionTxReceipt, err := parentChainClient.TransactionReceipt(ctx, common.HexToHash(config.BatchSubmissionTxHash))
 
@@ -129,7 +138,7 @@ func startBatchHandler(ctx context.Context, args []string) error {
 		return err
 	}
 
-	batchMap := make(map[uint64]*arbnode.SequencerInboxBatch)
+	batchMap := make(map[uint64]*mel.SequencerInboxBatch)
 
 	// We should use this way directly instead, however this needs to modify some codes in nitro source code
 	// batch, err := getBatchFromSubmissionTx(submissionTxReceipt, seqFilter)
@@ -157,7 +166,7 @@ func startBatchHandler(ctx context.Context, args []string) error {
 		return err
 	}
 
-	var batch *arbnode.SequencerInboxBatch
+	var batch *mel.SequencerInboxBatch
 
 	// Compare all batches in the block with the target batch number and get the batch we need
 	for _, subBatch := range batches {
@@ -180,49 +189,54 @@ func startBatchHandler(ctx context.Context, args []string) error {
 		client:          parentChainClient,
 	}
 
-	// We define a function to get batch data by seq num
+	// We define a function to get batch data by seq num. A `BatchPostingReport` delayed msg needs the data of the
+	// batch it reports on, and that batch is always posted in the same parent chain block as the report, so we only
+	// need to look at that single block.
 
-	batchFetcher := func(batchNum uint64) ([]byte, error) {
-		batchData, err := backend.GetBatchDataByNum(batchNum)
-		if err != nil {
-			if err == ErrUnknownBatch {
-				return nil, nil
-			} else {
+	batchFetcher := func(batchNum uint64, parentChainBlock uint64) ([]byte, error) {
+		if backend.batches[batchNum] == nil {
+			blockNum := new(big.Int).SetUint64(parentChainBlock)
+			blockBatches, err := seqInbox.LookupBatchesInRange(ctx, blockNum, blockNum)
+			if err != nil {
 				return nil, err
 			}
+			for _, blockBatch := range blockBatches {
+				if backend.batches[blockBatch.SequenceNumber] == nil {
+					backend.batches[blockBatch.SequenceNumber] = blockBatch
+				}
+			}
 		}
-		return batchData, nil
+		return backend.GetBatchDataByNum(batchNum)
 	}
 
 	// Now we need to get last batch's afterBatchDelayedCount, then we can get how many delayed msg in current batch by
 	// delayed msg in current batch = current batch's afterBatchDelayedCount - last batch's afterBatchDelayedCount
 
-	lastBatchDelayedCount, err := getAfterDelayedBySeqNum(int64(batch.SequenceNumber)-1, seqFilter)
+	lastBatchDelayedCount, err := getDelayedCountBeforeBatch(ctx, parentChainClient, chainConfig.SequencerInbox, batch, batchMap)
+	if err != nil {
+		return fmt.Errorf("failed to get delayed msg count before batch %d: %w", batch.SequenceNumber, err)
+	}
 
-	err = setDelayedToBackendByIndexRange(ctx, parentChainClient, chainConfig.SequencerInbox, chainConfig.Bridge, int64(lastBatchDelayedCount), int64(batch.AfterDelayedCount)-1, backend)
+	err = setDelayedToBackendByIndexRange(ctx, parentChainClient, chainConfig.Bridge, chainConfig.DeployedAt, lastBatchDelayedCount, batch.AfterDelayedCount, batch.ParentChainBlockNumber, backend, batchFetcher)
 	if err != nil {
 		return fmt.Errorf("failed to get delayed msg: %w", err)
 	}
 
-	// Get the batches related to target batch's `PostingReportBatch` tx
-	err = getPostingReportBatchAndfillin(ctx, parentChainClient, seqInbox, backend, batchFetcher)
+	dapReaders := daprovider.NewDAProviderRegistry()
 
-	if err != nil {
-		return err
+	// We now only support blob submssion tx, which needs a beacon chain endpoint to fetch the blobs from
+	if config.BlobClient.BeaconUrl != "" {
+		blobClient, err := headerreader.NewBlobClient(config.BlobClient, parentChainClient)
+		if err != nil {
+			return fmt.Errorf("failed to create blob client: %w", err)
+		}
+		if err := blobClient.Initialize(ctx); err != nil {
+			return fmt.Errorf("failed to initialize blob client: %w", err)
+		}
+		if err := dapReaders.SetupBlobReader(daprovider.NewReaderForBlobReader(blobClient)); err != nil {
+			return err
+		}
 	}
-
-	// initialize blob client
-	blobClient, err := headerreader.NewBlobClient(config.BlobClient, parentChainClient)
-	blobClient.Initialize(ctx)
-	if err != nil {
-		fmt.Println("failed to initialize blob client", "err", err)
-		return err
-	}
-
-	dapReaders := daprovider.NewReaderRegistry()
-
-	// We now only support blob submssion tx
-	dapReaders.SetupBlobReader(daprovider.NewReaderForBlobReader(blobClient))
 
 	// Get the bytes of main batch we are querying
 	bytes, batchBlockHash, err := backend.PeekSequencerInbox()
@@ -232,13 +246,13 @@ func startBatchHandler(ctx context.Context, args []string) error {
 	}
 
 	// Get sequencer message from this batch
-	parsedSequencerMsg, err := ParseSequencerMessage(ctx, backend.batchSeqNum, batchBlockHash, bytes, dapReaders, daprovider.KeysetPanicIfInvalid)
+	parsedSequencerMsg, err := arbstate.ParseSequencerMessage(ctx, backend.batchSeqNum, batchBlockHash, bytes, dapReaders, daprovider.KeysetPanicIfInvalid, nil)
 
 	if err != nil {
 		return err
 	}
 
-	txes, err := getTxHash(parsedSequencerMsg, lastBatchDelayedCount, backend)
+	txes, err := getTxHash(parsedSequencerMsg, lastBatchDelayedCount, backend, new(big.Int).SetUint64(config.ChildChainId), config.ArbosVersion)
 	if err != nil {
 		fmt.Println("failed to get tx hash")
 		return err
