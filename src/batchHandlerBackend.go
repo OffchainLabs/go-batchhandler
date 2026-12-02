@@ -6,12 +6,13 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/offchainlabs/nitro/arbnode"
+	"github.com/offchainlabs/nitro/arbnode/mel"
 	"github.com/offchainlabs/nitro/arbos/arbostypes"
 )
 
 type MultiplexerBackend struct {
 	batchSeqNum           uint64
-	batches               map[uint64]*arbnode.SequencerInboxBatch
+	batches               map[uint64]*mel.SequencerInboxBatch
 	delayedMessages       map[uint64]*arbostypes.L1IncomingMessage
 	positionWithinMessage uint64
 
@@ -21,7 +22,7 @@ type MultiplexerBackend struct {
 
 func (b *MultiplexerBackend) PeekSequencerInbox() ([]byte, common.Hash, error) {
 	seqNum := b.batchSeqNum
-	bytes, error := b.batches[seqNum].Serialize(b.ctx, b.client)
+	bytes, error := arbnode.SerializeSequencerInboxBatch(b.ctx, b.batches[seqNum], b.client)
 	return bytes, b.batches[seqNum].BlockHash, error
 }
 
@@ -29,19 +30,19 @@ func (b *MultiplexerBackend) GetBatchDataByNum(batchNum uint64) ([]byte, error) 
 	if b.batches[batchNum] == nil {
 		return nil, ErrUnknownBatch
 	}
-	return b.batches[batchNum].Serialize(b.ctx, b.client)
+	return arbnode.SerializeSequencerInboxBatch(b.ctx, b.batches[batchNum], b.client)
 }
 
-func (b *MultiplexerBackend) ReadInboxMessage(batchNum uint64) (*arbnode.SequencerInboxBatch, common.Hash, error) {
+func (b *MultiplexerBackend) ReadInboxMessage(batchNum uint64) (*mel.SequencerInboxBatch, common.Hash, error) {
 	if b.batches[batchNum] == nil {
 		return nil, common.Hash{}, ErrUnknownBatch
 	}
 	return b.batches[batchNum], b.batches[batchNum].BlockHash, nil
 }
 
-func (b *MultiplexerBackend) SetInboxMessage(batchNum uint64, batch *arbnode.SequencerInboxBatch) (bool, error) {
+func (b *MultiplexerBackend) SetInboxMessage(batchNum uint64, batch *mel.SequencerInboxBatch) (bool, error) {
 	if b.batches == nil {
-		b.batches = make(map[uint64]*arbnode.SequencerInboxBatch)
+		b.batches = make(map[uint64]*mel.SequencerInboxBatch)
 	}
 	if b.batches[batchNum] != nil {
 		return false, ErrOverwritingSeqMsg
